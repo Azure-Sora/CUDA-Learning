@@ -19,8 +19,8 @@ __global__ void matMulTiled4x4(
     int N,
     int K)
 {
-    int quadTile = TileSize * 4;
-    int tSize = 4;
+    const int quadTile = TileSize * 4;
+    const int tSize = 4;
 
     __shared__ float ATile[quadTile][TileSize]; // 64 x 16
     __shared__ float BTile[TileSize][quadTile]; // 16 x 64
@@ -95,6 +95,7 @@ __global__ void matMulTiled4x4(
         {
             float aReg[tSize]; // 取出ATile中的一列
             float bReg[tSize]; // 取出BTile中的一行
+            // 把会重复使用的数据先读进寄存器，比直接从sm读要再快一点
 
             for (int i = 0; i < tSize; ++i)
             {
@@ -399,9 +400,10 @@ int main()
     //     (N + block.x - 1) / block.x,
     //     (M + block.y - 1) / block.y);
     int doubleTile = TileSize * 2;
+    int quadTile = TileSize * 4;
     dim3 grid(
-        (N + doubleTile - 1) / doubleTile,
-        (M + doubleTile - 1) / doubleTile);
+        (N + quadTile - 1) / quadTile,
+        (M + quadTile - 1) / quadTile);
 
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
@@ -410,7 +412,7 @@ int main()
     cudaEventRecord(start);
 
     // matMulTiled<<<grid, block>>>(dA, dB, dC, M, N, K);
-    matMulTiled2x2<<<grid, block>>>(dA, dB, dC, M, N, K);
+    matMulTiled4x4<<<grid, block>>>(dA, dB, dC, M, N, K);
 
     cudaEventRecord(stop);
     cudaEventSynchronize(stop);

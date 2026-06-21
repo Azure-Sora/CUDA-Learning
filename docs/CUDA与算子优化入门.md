@@ -401,9 +401,13 @@ __global__ void matMulNaive(const float *A,
 }
 ```
 
+> [!tip]
+>
+> ！？慢慢？！：global memory 中的 A/B 数据被大量重复读取
+
 ### tiled MatMul
 
-- 每个线程只负责一个元素，导致很多线程会重复读取同一批数据（同一行的线程会反复读取同一行，同一列的线程会反复读取同一列）
+- 每个线程只单独负责一个元素，导致很多线程会重复读取同一批数据（同一行的线程会反复读取同一行，同一列的线程会反复读取同一列）
 - 分块读入shared memory，分块累加
 
 ```c++
@@ -466,12 +470,26 @@ __global__ void matMulTiled(const float *A,
 - 线程内部累积部分和，最后填入C
 - 对于一个Block内来说，除了BlockTile所在的16*16之外，其他元素都只读了一次，减少了重复读取
 
+> [!important]
+>
+> 此处TILE=16 比 TILE=32和TILE=8都快
+>
+> TILE=8 的问题是：block 太小，数据复用不够，计算密度低
+>
+> TILE=32 的问题是：单个 block 太大，SM 上可同时驻留的 block 数可能减少，调度灵活性变差，同步成本变高
+>
+> 而 TILE=16刚好是一个比较好的折中点。
+
+> [!tip]
+>
+> 有点弱！？：每个线程只算一个 C 元素，计算粒度太小
+
 ### 和tiledTranspose的区别
 
 - tiledTranspose是为了改善访存合并
 - tiledMatMul是为了提高数据复用率，减少重复读取
 
-### thread tile：2x2
+### register tiling / thread tile：2x2内分块
 
 - 一个线程一个计算密度太低，线程的生命周期开销远超计算开销
 - 一个线程内完成2x2的区域计算
@@ -583,7 +601,17 @@ __global__ void matMulTiled2x2(const float *A,
   - `dim3 grid((N + doubleTile - 1) / doubleTile,(M + doubleTile - 1) / doubleTile);`
 
 
-### register tiling：4x4
+> [!note]
+>
+> shared memory tiled 是 block 级复用，register tiling 是线程级复用。
+
+> [!tip]
+>
+> 这么强！？：一个线程计算多个 C 元素，多个累加器放在寄存器里，大幅提高每个线程的计算量和数据复用率
+
+### 4x4内分块
+
+- 更通用的代码 $\downarrow$
 
 ```c++
 __global__ void matMulTiled4x4(
@@ -670,6 +698,7 @@ __global__ void matMulTiled4x4(
         {
             float aReg[tSize]; // 取出ATile中的一列
             float bReg[tSize]; // 取出BTile中的一行
+            // 把会重复使用的数据先读进寄存器，比直接从sm读要再快一点
 
             for (int i = 0; i < tSize; ++i)
             {
@@ -716,4 +745,20 @@ __global__ void matMulTiled4x4(
     }
 }
 ```
+
+- 比2x2更快
+- 提高了 arithmetic intensity 计算密度，也就是计算量 / 访存量
+
+> [!note]
+>
+> 如果继续无限加大register tile，每个线程需要的寄存器增多，会导致每个 SM 能同时运行的线程变少，甚至可能发生 register spill，把寄存器溢出到 local memory（和global memory位于同一个区域，速度相近）
+
+> A、B、C：4000x4000
+>
+> Naive：2500GFLOPS
+> TILE=8：3200 GFLOPS
+> TILE=16：4100 GFLOPS
+> TILE=32：3500 GFLOPS
+> 2x2 register tile：11000 GFLOPS
+> 4x4 register tile：17000 GFLOPS
 
