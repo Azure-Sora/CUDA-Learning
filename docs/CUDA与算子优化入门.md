@@ -762,3 +762,96 @@ __global__ void matMulTiled4x4(
 > 2x2 register tile：11000 GFLOPS
 > 4x4 register tile：17000 GFLOPS
 
+### 进一步优化
+
+**向量化存取**
+
+```c++
+int k0 = t * BK;
+
+        int vecAElements = BM * BK / 4;
+
+        for (int idx = tid; idx < vecAElements; idx += numThreads)
+        {
+            int r = idx / (BK / 4);
+            int c4 = (idx % (BK / 4)) * 4;
+
+            int globalRow = blockRow + r;
+            int globalCol = k0 + c4;
+
+            if (globalRow < M && globalCol + 3 < K && K % 4 == 0)
+            {
+                float4 v = *reinterpret_cast<const float4 *>(
+                    &A[globalRow * K + globalCol]);
+
+                *reinterpret_cast<float4 *>(&ATile[r][c4]) = v;
+            }
+            else
+            {
+                for (int p = 0; p < 4; ++p)
+                {
+                    if (globalRow < M && globalCol + p < K)
+                    {
+                        ATile[r][c4 + p] = A[globalRow * K + globalCol + p];
+                    }
+                    else
+                    {
+                        ATile[r][c4 + p] = 0.0f;
+                    }
+                }
+            }
+        }
+```
+
+- 通过强转的方式用float4来加载并排且不会溢出的四个float，减少load指令
+
+**增大BK：减少Tile数**
+
+- 减少同步开销，提高单次shared memory利用率
+
+**shared memory 访问方式**
+
+```c++
+for (int i = 0; i < TM; ++i)
+{
+    aReg[i] = ATile[threadRow + i][k];
+}
+
+for (int j = 0; j < TN; ++j)
+{
+    bReg[j] = BTile[k][threadCol + j]; // <-- 这里会存在 bank conflict
+}
+// 对一个线程来说，连着读BTile的8个float很舒服
+// 但对于一个warp来说，它们的读取起始点间隔32B，那每4个线程就会和下4个线程起冲突
+```
+
+**连续访问会更快？**
+
+- 尝试将A矩阵转置存储，这样累加计算时一个线程内读取是连续的
+  - 结果：速度变慢
+- `aReg[i] = ATile[threadRow + i][k];`而`int threadRow = ty * TM;`
+  - ATile的读取位置只和ty有关
+  - block(16,16)->一个warp内是ty=x与ty=x+1的32个线程
+  - 这32个线程只有两种ty，它们很有可能会在同时读同一个数据，触发广播
+
+> [!note]
+>
+> shared memory 里，“连续访问”不一定总比“多个线程读同一个地址”更快
+
+**减少BTile的Bank Conflict**
+
+```c++
+constexpr int B_GROUP = 8;
+constexpr int B_STRIDE = 12;
+constexpr int B_SMEM_COLS = (BN / B_GROUP) * B_STRIDE;
+__shared__ float ATile[BM][BK];
+__shared__ float BTile[BK][B_SMEM_COLS]; // 让每8列占12个float的位置
+// 0,8,16,24,32...(每4线程冲突) -> 0,12,24,36,48,60,72,84,96...(每8线程冲突)
+
+int smemBCol(int logicalCol)
+{
+    return (logicalCol / B_GROUP) * B_STRIDE + (logicalCol % B_GROUP);
+}
+```
+
+> 16500GFLOPS -> 18500GFLOPS
